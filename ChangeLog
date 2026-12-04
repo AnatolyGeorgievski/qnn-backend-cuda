@@ -24,3 +24,5 @@
 Полный список: `docs/COVERAGE.md`.
 
 Следующий ход: повторить только `FLASH_ATTN_EXT` со сборкой `GGML_CUDA_FA_ALL_QUANTS=ON`. Карты при этом заняты сервером на 18081, его не снимать.
+
+Отладка как у OpenCL. `ggml_backend_cuda_device_supports_op` печатает `UNSUPPORTED OP` с именем операции и типами двух входов, когда устройство отказывает. План закрытия этих отказов: `docs/PLAN.md`.
