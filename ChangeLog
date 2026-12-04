@@ -2,9 +2,25 @@
 
 ## 2026-12-04
 
-Первый срез. В `src/` лежит `ggml-cuda` из llama.cpp, тот же `CMakeLists.txt`, что собран на arc3. Тесты по операциям ещё не отделены. Цель репозитория — все `test-backend-ops` зелёные, устройство своё.
+Первый срез. В `src/` лежит `ggml-cuda` из llama.cpp. `CMakeLists.txt` совпал с деревом на arc3, md5 `4c4935c800ab6057038624749df4e94a`. Это та сборка, которой поднят llama-server на порту 18081. Заголовок `ggml/include/ggml-cuda.h` остаётся в llama.cpp: каталог `src/` ложится на `ggml/src/ggml-cuda`.
 
-ADD на CUDA0 сошёлся: 167 из 167. Полный прогон `-b CUDA0` идёт на arc3, лог `/tmp/cuda-ops-2026-12-04.log`.
-Полный прогон CUDA0: 20488 из 20488, падений нет. Лог `/tmp/cuda-ops-2026-12-04.log`.
+Готового cubin в репозитории нет. Ядра собирает nvcc при сборке библиотеки. В `qnn-backend-rpc` точка старта устройства — `ggml_backend_cuda_init` в `src/rpc-server.cpp:210`. Поиск `nvrtc`, `cuModuleLoad` и файлов `.cubin` / `.fatbin` в том дереве дал ноль совпадений.
 
-Отказ устройства, не падение сверки: 3963 случая, из них FLASH_ATTN_EXT 1339 и IM2COL_3D 1024. Список в `docs/COVERAGE.md`.
+Прогон `test-backend-ops -b CUDA0` на arc3. Две RTX PRO 4000, архитектура `120a`, toolkit CUDA 13.2. Бинарь `/home/george/src/llama.cpp/build/bin/test-backend-ops`, сборка 14 ноября 2026. Ключи: `GGML_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=120a`, `GGML_CUDA_FA=ON`, `GGML_CUDA_FA_ALL_QUANTS=OFF`. Сервер модели на 18081 не снимался. Лог `/tmp/cuda-ops-2026-12-04.log`.
+
+Сверка с CPU: **20488 из 20488**, падений нет. ADD внутри прогона: 167 из 167.
+
+Отказ устройства в этот счёт не входит. Строка `not supported [CUDA0]` без такого же отказа CPU: 3963 случая. Ещё 3082 отказа совпали с CPU, оба не берут. Крупное среди отказов только CUDA:
+
+- FLASH_ATTN_EXT 1339, типы вроде `iq4_nl`, не `f16`;
+- IM2COL_3D 1024;
+- SET_ROWS 420;
+- CPY 252;
+- MUL_MAT 197, среди них `tq2_0`;
+- MUL_MAT_ID 193;
+- MUL_MAT_FUSION 168;
+- OUT_PROD 160.
+
+Полный список: `docs/COVERAGE.md`.
+
+Следующий ход: повторить только `FLASH_ATTN_EXT` со сборкой `GGML_CUDA_FA_ALL_QUANTS=ON`. Карты при этом заняты сервером на 18081, его не снимать.
