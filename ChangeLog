@@ -33,3 +33,5 @@
 - TinyLlama-1.1B-Chat Q4_K_M, 669 МБ. «The capital of France is» → Paris. Промпт 1312 т/с, генерация 490 т/с. Строк `UNSUPPORTED OP` нет.
 
 Файлы: `/home/george/models/gguf/small/` на arc3.
+
+Прогон только `FLASH_ATTN_EXT` на сборке `build-fa`, `GGML_CUDA_FA_ALL_QUANTS=ON`, компилятор CUDA 13.2. Сверка: **4382 из 4382**, падений нет. Отказ устройства остался 1339: 982 случая `f16/f16`, 337 `iq4_nl`. Флаг квантов эти отказы не снял. Лог `/tmp/cuda-fa-ops.log`. Сервер 18081 не снимался.
