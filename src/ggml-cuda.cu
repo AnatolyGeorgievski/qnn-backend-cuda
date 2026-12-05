@@ -2457,6 +2457,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // Therefore, in such cases use cuBLAS.
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    // Вход не f32 уходит в cuBLAS. Для веса f32 это постоянный путь.
+    // bf16 и f8_e4m3 со временем идут своим ядром, пока остаются здесь.
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
@@ -6251,9 +6253,6 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                             (ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_OAI || ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_CLAMP)) {
                         return false;
                     }
-                    if (op->src[0]->type == GGML_TYPE_F16 && ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_OAI) {
-                        return false;
-                    }
                     return ggml_is_contiguous_1(op->src[0]);
                 default:
                     return false;
@@ -6267,7 +6266,12 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
                 if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
-                    return false;
+                    // f32 × f16 — cuBLAS. f8_e4m3 × f16 пока тоже: своё ядро позже, не cuBLAS.
+                    const bool cublas_f16_b = op->op == GGML_OP_MUL_MAT && op->type == GGML_TYPE_F32 &&
+                        (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F8_E4M3);
+                    if (!cublas_f16_b) {
+                        return false;
+                    }
                 }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
                 const bool f32_src1_ok = GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE;
@@ -6329,7 +6333,15 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                 }
             }
         case GGML_OP_OUT_PROD:
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+            {
+                const ggml_type a = op->src[0]->type;
+                const bool a_ok = a == GGML_TYPE_F32 || a == GGML_TYPE_F16 || a == GGML_TYPE_BF16 ||
+                    a == GGML_TYPE_F8_E4M3 || a == GGML_TYPE_Q4_0 || a == GGML_TYPE_Q4_1 ||
+                    a == GGML_TYPE_Q5_0 || a == GGML_TYPE_Q5_1 || a == GGML_TYPE_Q8_0 ||
+                    a == GGML_TYPE_Q4_K || a == GGML_TYPE_Q6_K;
+                return op->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && a_ok &&
+                    (a == GGML_TYPE_F32 || ggml_is_contiguous(op->src[0]));
+            }
         case GGML_OP_GET_ROWS:
             {
                 switch (op->src[0]->type) {
@@ -6376,10 +6388,17 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                            (
                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||
                                op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 ||
-                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL) &&
+                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_Q4_K ||
+                               op->type == GGML_TYPE_Q6_K || op->type == GGML_TYPE_IQ4_NL) &&
                                op->src[0]->type == GGML_TYPE_F32
                            ) || (
-                               op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F16
+                               op->src[0]->type == GGML_TYPE_F16 &&
+                               (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 ||
+                                op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||
+                                op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 ||
+                                op->type == GGML_TYPE_Q5_0 || op->type == GGML_TYPE_Q5_1 ||
+                                op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_Q4_K ||
+                                op->type == GGML_TYPE_Q6_K)
                            )
                        ) &&
                        (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32);
@@ -6403,6 +6422,16 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F8_E4M3 && src1_type == GGML_TYPE_F32) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_F8_E4M3 &&
+                    (src1_type == GGML_TYPE_F16 || src1_type == GGML_TYPE_BF16)) {
+                    return true;
+                }
+                if (src0_type == src1_type && ggml_blck_size(src0_type) > 1 &&
+                    op->src[0]->nb[0] == ggml_type_size(src0_type) &&
+                    op->src[1]->nb[0] == ggml_type_size(src1_type) &&
+                    op->src[0]->ne[0] % ggml_blck_size(src0_type) == 0) {
                     return true;
                 }
                 if ((src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_BF16 || src0_type == GGML_TYPE_F16) &&
@@ -6441,6 +6470,21 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_IQ4_NL) {
+                    return true;
+                }
+                if ((src0_type == GGML_TYPE_F16 || src0_type == GGML_TYPE_BF16) &&
+                    (src1_type == GGML_TYPE_Q4_0 || src1_type == GGML_TYPE_Q4_1 ||
+                     src1_type == GGML_TYPE_Q5_0 || src1_type == GGML_TYPE_Q5_1 ||
+                     src1_type == GGML_TYPE_Q8_0 || src1_type == GGML_TYPE_Q4_K ||
+                     src1_type == GGML_TYPE_Q6_K)) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_F32 &&
+                    (src1_type == GGML_TYPE_Q4_K || src1_type == GGML_TYPE_Q6_K)) {
+                    return true;
+                }
+                if ((src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q6_K) &&
+                    src1_type == GGML_TYPE_F32) {
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_I32) {
@@ -6483,8 +6527,8 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                                (
                                    (
                                        dim == 3 &&
-                                       ggml_is_contiguous(op->src[0]) &&
-                                       ggml_is_contiguous(op->src[1])
+                                       ggml_is_contiguous_to_3(op->src[0]) &&
+                                       ggml_is_contiguous_to_3(op->src[1])
                                    ) || (
                                        dim != 3 &&
                                        ggml_is_contiguous_to_3(op->src[0]) &&
@@ -6526,7 +6570,8 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_NORM:
         case GGML_OP_L2_NORM:
-            return ggml_is_contiguous_rows(op->src[0]);
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   op->src[0]->nb[0] % sizeof(float) == 0;
         case GGML_OP_RMS_NORM:
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type &&
                    ggml_is_contiguous_rows(op->src[0]);
@@ -6556,6 +6601,10 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
             if (op->src[0]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_BF16) {
                 return op->src[0]->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16 &&
                     (op->src[1]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_F32);
+            }
+            if (op->src[0]->type == GGML_TYPE_F8_E4M3 && op->src[1]->type == GGML_TYPE_F32 &&
+                    op->type == GGML_TYPE_F8_E4M3) {
+                return true;
             }
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
                    (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
@@ -6598,12 +6647,33 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
             return false;
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK: {
-            return op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) && ggml_is_contiguous_2(op->src[0]);
+            // Голова сплошная. Старшие оси ядро читает по nb[].
+            return op->src[0]->nb[0] == ggml_type_size(op->src[0]->type);
         }
         case GGML_OP_IM2COL:
-        case GGML_OP_IM2COL_3D:
-        case GGML_OP_CONV_2D:
             return (ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]));
+        case GGML_OP_CONV_2D: {
+            const ggml_tensor * kernel = op->src[0];
+            const ggml_tensor * input  = op->src[1];
+            const auto aligned = [](const ggml_tensor * t) {
+                const size_t es = ggml_element_size(t);
+                return es != 0 && t->nb[0] % es == 0 && t->nb[1] % es == 0 && t->nb[2] % es == 0 && t->nb[3] % es == 0;
+            };
+            return input->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   (kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32) &&
+                   aligned(input) && aligned(kernel) && aligned(op);
+        }
+        case GGML_OP_IM2COL_3D: {
+            // Input is addressed by nb[]. A view with a wider row stride is valid.
+            // The kernel tensor is not read, only its shape.
+            const struct ggml_tensor * src1 = op->src[1];
+            const size_t es = ggml_element_size(src1);
+            return src1->type == GGML_TYPE_F32 &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                   es != 0 &&
+                   src1->nb[0] % es == 0 && src1->nb[1] % es == 0 &&
+                   src1->nb[2] % es == 0 && src1->nb[3] % es == 0;
+        }
         case GGML_OP_CONV_3D:
             return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
                    op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&

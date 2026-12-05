@@ -154,12 +154,21 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     ggml_row_size(src0->type, src0->ne[0])/sizeof(T), src0->ne[1], src0->ne[2],
                     ggml_row_size(dst->type, dst->ne[0])/sizeof(T),  dst->ne[1],  dst->ne[2], dim, stream);
         }
-    } else if (dim == 3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
-        const size_t size0 = ggml_nbytes(src0);
-        const size_t size1 = ggml_nbytes(src1);
-
-        CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
+    } else if (dim == 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
+        // Первые три оси сплошные. По четвёртой у вида может быть шаг больше куска.
+        const size_t slab0 = src0->nb[2] * (size_t) src0->ne[2];
+        const size_t slab1 = src1->nb[2] * (size_t) src1->ne[2];
+        const size_t slabd = dst->nb[2] * (size_t) dst->ne[2];
+        char * dst_d = (char *) dst->data;
+        for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_d + (size_t) i3 * slabd,
+                (const char *) src0->data + (size_t) i3 * src0->nb[3], slab0, cudaMemcpyDeviceToDevice, stream));
+        }
+        dst_d += (size_t) src0->ne[3] * slabd;
+        for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_d + (size_t) i3 * slabd,
+                (const char *) src1->data + (size_t) i3 * src1->nb[3], slab1, cudaMemcpyDeviceToDevice, stream));
+        }
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
@@ -206,8 +215,8 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     if (ggml_is_quantized(src0->type)) {
         if (dim == 3) {
-            GGML_ASSERT(ggml_is_contiguous(src0));
-            GGML_ASSERT(ggml_is_contiguous(src1));
+            GGML_ASSERT(ggml_is_contiguous_to_3(src0));
+            GGML_ASSERT(ggml_is_contiguous_to_3(src1));
         } else {
             GGML_ASSERT(ggml_is_contiguous_to_3(src0));
             GGML_ASSERT(ggml_is_contiguous_to_3(src1));

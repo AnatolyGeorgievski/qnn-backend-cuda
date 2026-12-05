@@ -1,4 +1,5 @@
 #include "out-prod.cuh"
+#include "convert.cuh"
 
 #include <cstdint>
 
@@ -30,7 +31,6 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
@@ -44,17 +44,39 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ne2 == src1->ne[2]);
     GGML_ASSERT(ne3 == src1->ne[3]);
 
-    const float * src0_d = (const float *) src0->data;
     const float * src1_d = (const float *) src1->data;
     float       *  dst_d = (float       *)  dst->data;
 
     cudaStream_t   stream = ctx.stream();
     cublasHandle_t handle = ctx.cublas_handle();
 
+    // Вес не f32 переводится в сплошной f32. Дальше тот же sgemm.
+    ggml_cuda_pool_alloc<float> src0_as_f32(ctx.pool());
+    const float * src0_d;
+    int64_t lda_src0;
+    size_t s02_src0;
+    size_t s03_src0;
+    if (src0->type == GGML_TYPE_F32) {
+        src0_d   = (const float *) src0->data;
+        lda_src0 = nb01 / (int64_t) sizeof(float);
+        s02_src0 = nb02 / sizeof(float);
+        s03_src0 = nb03 / sizeof(float);
+    } else {
+        const to_fp32_cuda_t conv = ggml_get_to_fp32_cuda(src0->type);
+        GGML_ASSERT(conv != nullptr);
+        GGML_ASSERT(ggml_is_contiguous(src0));
+        src0_as_f32.alloc(ggml_nelements(src0));
+        conv(src0->data, src0_as_f32.get(), ggml_nelements(src0), stream);
+        src0_d   = src0_as_f32.get();
+        lda_src0 = ne00;
+        s02_src0 = (size_t) (ne00 * ne01);
+        s03_src0 = s02_src0 * (size_t) ne02;
+    }
+
     const float alpha = 1.0f;
     const float beta = 0.0f;
 
-    const int64_t lda = nb01 / sizeof(float);
+    const int64_t lda = lda_src0;
     const int64_t ldc = nb1  / sizeof(float);
 
     const bool src1_T = ggml_is_transposed(src1);
@@ -63,8 +85,8 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(                             (src1_T ?        nb11 :        nb10) == sizeof(float));
 
     // data strides in dimensions 2/3
-    const size_t s02 = nb02 / sizeof(float);
-    const size_t s03 = nb03 / sizeof(float);
+    const size_t s02 = s02_src0;
+    const size_t s03 = s03_src0;
     const size_t s12 = nb12 / sizeof(float);
     const size_t s13 = nb13 / sizeof(float);
     const size_t s2  = nb2  / sizeof(float);

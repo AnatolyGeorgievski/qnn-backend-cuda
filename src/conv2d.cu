@@ -12,6 +12,36 @@ struct conv_params {
     const int64_t IC, OC;
     const int64_t B;
     const int64_t TOTAL;
+    // Шаги в элементах. Сплошной WHCN и переставленный CWHN считаются одним кодом.
+    const int64_t in_s0, in_s1, in_s2, in_s3;
+    const int64_t kn_s0, kn_s1, kn_s2, kn_s3;
+    const int64_t out_s0, out_s1, out_s2, out_s3;
+};
+
+struct strided_layout {
+    __device__ static int64_t input_index(int64_t n, int64_t c, int64_t y, int64_t x, const conv_params & P) {
+        return n * P.in_s3 + c * P.in_s2 + y * P.in_s1 + x * P.in_s0;
+    }
+
+    __device__ static int64_t kernel_index(int64_t c_out, int64_t c_in, int64_t ky, int64_t kx, const conv_params & P) {
+        return c_out * P.kn_s3 + c_in * P.kn_s2 + ky * P.kn_s1 + kx * P.kn_s0;
+    }
+
+    __device__ static int64_t output_index(int64_t n, int64_t c, int64_t y, int64_t x, const conv_params & P) {
+        return n * P.out_s3 + c * P.out_s2 + y * P.out_s1 + x * P.out_s0;
+    }
+
+    __device__ static void unpack_indices(int64_t             global_idx,
+                                          const conv_params & P,
+                                          int64_t &           n,
+                                          int64_t &           c,
+                                          int64_t &           out_y,
+                                          int64_t &           out_x) {
+        out_x = global_idx % P.OW;
+        out_y = (global_idx / P.OW) % P.OH;
+        c     = (global_idx / (P.OW * P.OH)) % P.OC;
+        n     = global_idx / (P.OW * P.OH * P.OC);
+    }
 };
 
 struct kernel_bounds {
@@ -109,7 +139,7 @@ static __global__ void conv2d_kernel(const float * __restrict__ input,
 template <typename T>
 static void conv2d_cuda(const float * X_D, const T * K_D, float * Y_D, const conv_params P, cudaStream_t st) {
     const int blocks = (P.TOTAL + CUDA_CONV2D_BLOCK_SIZE - 1) / CUDA_CONV2D_BLOCK_SIZE;
-    conv2d_kernel<T, whcn_layout><<<blocks, CUDA_CONV2D_BLOCK_SIZE, 0, st>>>(X_D, K_D, Y_D, P);
+    conv2d_kernel<T, strided_layout><<<blocks, CUDA_CONV2D_BLOCK_SIZE, 0, st>>>(X_D, K_D, Y_D, P);
 }
 
 static __global__ void
@@ -339,8 +369,6 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     float *             Y_D    = (float *) dst->data;
 
     GGML_ASSERT(input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_contiguous(input));
-    GGML_ASSERT(ggml_is_contiguous(kernel));
     GGML_ASSERT(kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32);
 
     // same number of input channels
@@ -356,9 +384,6 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int       DL_X = p[4];  // dilation_x
     const int       DL_Y = p[5];  // dilation_y
 
-    // No cwhn
-    GGML_ASSERT(p[6] == false);
-
     const int64_t IW = input->ne[0];   // input_w
     const int64_t IH = input->ne[1];   // input_h
     const int64_t OW = dst->ne[0];     // output_w
@@ -370,7 +395,14 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t B  = input->ne[3];   // n_batches
 
     const int64_t total  = B * OC * OH * OW;
-    conv_params   params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total };
+    const size_t  kn_es  = ggml_element_size(kernel);
+    conv_params   params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total,
+        (int64_t) (input->nb[0] / sizeof(float)), (int64_t) (input->nb[1] / sizeof(float)),
+        (int64_t) (input->nb[2] / sizeof(float)), (int64_t) (input->nb[3] / sizeof(float)),
+        (int64_t) (kernel->nb[0] / kn_es), (int64_t) (kernel->nb[1] / kn_es),
+        (int64_t) (kernel->nb[2] / kn_es), (int64_t) (kernel->nb[3] / kn_es),
+        (int64_t) (dst->nb[0] / sizeof(float)), (int64_t) (dst->nb[1] / sizeof(float)),
+        (int64_t) (dst->nb[2] / sizeof(float)), (int64_t) (dst->nb[3] / sizeof(float)) };
 
     const auto & device = ggml_cuda_info().devices[ctx.device];
     const bool   use_mma =
@@ -386,7 +418,8 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t padded_w = IW + 2 * int64_t(PD_X), padded_h = IH + 2 * int64_t(PD_Y);
     const bool    padded_fits = padded_w > 0 && padded_w <= limit && padded_h > 0 && padded_h <= limit &&
                              padded_w * padded_h <= limit && IC * B <= limit / (padded_w * padded_h);
-    if (kernel->type == GGML_TYPE_F16 && (use_mma || use_blas || use_simt) && (use_blas || !small_conv) &&
+    if (ggml_is_contiguous(input) && ggml_is_contiguous(kernel) &&
+        kernel->type == GGML_TYPE_F16 && (use_mma || use_blas || use_simt) && (use_blas || !small_conv) &&
         ggml_nelements(input) <= limit && ggml_nelements(kernel) <= limit && total <= limit && padded_fits &&
         PD_X >= 0 && PD_Y >= 0 && ST_X > 0 && ST_Y > 0 && DL_X > 0 && DL_Y > 0 &&
         (OW - 1) * ST_X + (KW - 1) * DL_X < padded_w && (OH - 1) * ST_Y + (KH - 1) * DL_Y < padded_h &&
@@ -402,7 +435,8 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             conv2d_pad_f16<<<(padded_total + 255) / 256, 256, 0, st>>>(X_D, x_half.get(), int(IW), int(IH), pw, ph,
                                                                        PD_X, PD_Y, padded_total);
         }
-        const conv_params padded_params = { pw, ph, OW, OH, KW, KH, ST_X, ST_Y, 0, 0, DL_X, DL_Y, IC, OC, B, total };
+        const conv_params padded_params = { pw, ph, OW, OH, KW, KH, ST_X, ST_Y, 0, 0, DL_X, DL_Y, IC, OC, B, total,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         if (use_blas) {
             const float    alpha = 1.0f, beta = 0.0f;
             const int      positions = int(OW * OH);

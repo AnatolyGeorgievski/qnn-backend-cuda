@@ -386,6 +386,56 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+// q4_K / q6_K → f32. Один поток собирает блок, деквант тот же, что у матрицы.
+template <void (*dequant)(const void *, const int64_t, float *, const int), int ntid>
+static __global__ void cpy_k_f32(const char * cx, char * cdst, const int64_t ne,
+                                 const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
+                                 const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11,
+                                 const int64_t nb12, const int64_t nb13) {
+    const int qk = QK_K;
+    const int64_t i = ((int64_t)blockDim.x*blockIdx.x + threadIdx.x)*qk;
+
+    if (i >= ne) {
+        return;
+    }
+
+    const int64_t i03 = i/(ne00 * ne01 * ne02);
+    const int64_t i02 = (i - i03*ne00*ne01*ne02 )/ (ne00*ne01);
+    const int64_t i01 = (i - i03*ne00*ne01*ne02  -  i02*ne01*ne00) / ne00;
+    const int64_t i00 = i - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+    const int64_t x_offset = (i00/qk)*nb00 + i01*nb01 + i02*nb02 + i03 * nb03;
+
+    const int64_t i13 = i/(ne10 * ne11 * ne12);
+    const int64_t i12 = (i - i13*ne10*ne11*ne12) / (ne10*ne11);
+    const int64_t i11 = (i - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+    const int64_t i10 = i - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+    const int64_t dst_offset = i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13;
+
+    float tmp[QK_K];
+    for (int tid = 0; tid < ntid; ++tid) {
+        dequant(cx + x_offset, 0, tmp, tid);
+    }
+
+    ggml_cuda_pdl_sync();
+    float * y = (float *)(cdst + dst_offset);
+    for (int j = 0; j < qk; ++j) {
+        y[j] = tmp[j];
+    }
+}
+
+template <void (*dequant)(const void *, const int64_t, float *, const int), int ntid>
+static void ggml_cpy_k_f32_cuda(
+    const char * cx, char * cdst, const int64_t ne,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
+    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13, cudaStream_t stream) {
+
+    GGML_ASSERT(ne % QK_K == 0);
+    const int64_t num_blocks = (ne/QK_K + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+    GGML_ASSERT(num_blocks <= INT_MAX);
+    cpy_k_f32<dequant, ntid><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
+        (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+}
+
 // check if a same-type copy reduces to a 2D strided copy (height rows of width
 // contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
@@ -424,6 +474,34 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     dpitch = src1->nb[d];
 
     return spitch >= width && dpitch >= width;
+}
+
+// Один блок кванта — type_size байт. Ось 0 не разрезана: nb[0] равен размеру блока.
+static __global__ void cpy_blocks(const char * cx, char * cdst, const int64_t nblocks, const int ts,
+                                  const int64_t nblk0, const int64_t ne01, const int64_t ne02,
+                                  const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
+                                  const int64_t nblk1, const int64_t ne11, const int64_t ne12,
+                                  const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= nblocks) {
+        return;
+    }
+
+    const int64_t i03 = i / (nblk0 * ne01 * ne02);
+    const int64_t i02 = (i - i03 * nblk0 * ne01 * ne02) / (nblk0 * ne01);
+    const int64_t i01 = (i - i03 * nblk0 * ne01 * ne02 - i02 * nblk0 * ne01) / nblk0;
+    const int64_t ib0 = i - i03 * nblk0 * ne01 * ne02 - i02 * nblk0 * ne01 - i01 * nblk0;
+
+    const int64_t i13 = i / (nblk1 * ne11 * ne12);
+    const int64_t i12 = (i - i13 * nblk1 * ne11 * ne12) / (nblk1 * ne11);
+    const int64_t i11 = (i - i13 * nblk1 * ne11 * ne12 - i12 * nblk1 * ne11) / nblk1;
+    const int64_t ib1 = i - i13 * nblk1 * ne11 * ne12 - i12 * nblk1 * ne11 - i11 * nblk1;
+
+    const char * src = cx + ib0 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+    char * dst = cdst + ib1 * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    for (int b = 0; b < ts; ++b) {
+        dst[b] = src[b];
+    }
 }
 
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
@@ -474,6 +552,18 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         {
             CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
         }
+    } else if (src0->type == src1->type && ggml_blck_size(src0->type) > 1 &&
+               nb00 == (int64_t) ggml_type_size(src0->type) &&
+               nb10 == (int64_t) ggml_type_size(src1->type)) {
+        const int64_t blck = ggml_blck_size(src0->type);
+        const int64_t nblk0 = ne00 / blck;
+        const int64_t nblk1 = ne10 / blck;
+        const int64_t nblocks = ne / blck;
+        const int ts = (int) ggml_type_size(src0->type);
+        const int blocks = (nblocks + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+        cpy_blocks<<<blocks, CUDA_CPY_BLOCK_SIZE, 0, main_stream>>>(
+            src0_ddc, src1_ddc, nblocks, ts, nblk0, ne01, ne02, nb00, nb01, nb02, nb03,
+            nblk1, ne11, ne12, nb10, nb11, nb12, nb13);
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
@@ -497,6 +587,7 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
     } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F8_E4M3) {
+        // KV: перевод bf16 → f8 поэлементный. Своё квантование по оси времени — сюда, для f8 или hf8.
         if (contiguous_srcs) {
             ggml_cpy_scalar_contiguous_cuda<nv_bfloat16, ggml_fp8_e4m3_t>
                 (src0_ddc, src1_ddc, ne, main_stream);
@@ -504,6 +595,12 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             ggml_cpy_scalar_cuda<nv_bfloat16, ggml_fp8_e4m3_t>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
+    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F16) {
+        ggml_cpy_scalar_cuda<ggml_fp8_e4m3_t, half>
+            (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_BF16) {
+        ggml_cpy_scalar_cuda<ggml_fp8_e4m3_t, nv_bfloat16>
+            (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F32) {
         if (contiguous_srcs) {
             ggml_cpy_scalar_contiguous_cuda<ggml_fp8_e4m3_t, float>
@@ -648,6 +745,23 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         } else {
             ggml_cpy_scalar_cuda<int32_t, float>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        }
+    } else if ((src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+               (src1->type == GGML_TYPE_Q4_0 || src1->type == GGML_TYPE_Q4_1 ||
+                src1->type == GGML_TYPE_Q5_0 || src1->type == GGML_TYPE_Q5_1 ||
+                src1->type == GGML_TYPE_Q8_0)) {
+        ggml_cuda_cpy_flt_q(ctx, src0, src1);
+    } else if ((src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+               (src1->type == GGML_TYPE_Q4_K || src1->type == GGML_TYPE_Q6_K)) {
+        ggml_cuda_cpy_kquant(ctx, src0, src1);
+    } else if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
+               src1->type == GGML_TYPE_F32) {
+        if (src0->type == GGML_TYPE_Q4_K) {
+            ggml_cpy_k_f32_cuda<dequantize_q4_K<float>, 32>(
+                src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        } else {
+            ggml_cpy_k_f32_cuda<dequantize_q6_K<float>, 64>(
+                src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
     } else {
         GGML_ABORT("%s: unsupported type combination (%s to %s)\n", __func__,

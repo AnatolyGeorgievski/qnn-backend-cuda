@@ -264,6 +264,9 @@ if (CUDAToolkit_FOUND)
     endif()
 
     target_compile_options(ggml-cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDA_FLAGS}>")
+    # q4_K/q6_K эталон расходится при -use_fast_math. Точные деление и корень.
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kquant-rows.cu PROPERTIES
+        COMPILE_OPTIONS "--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false")
 else()
     message(FATAL_ERROR "CUDA Toolkit not found")
 endif()
