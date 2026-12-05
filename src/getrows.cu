@@ -149,7 +149,7 @@ static __global__ void k_get_rows_back_float(
             if (rows[i] != dst_row) {
                 continue;
             }
-            sum += grad[i*ncols + col];
+            sum += ggml_cuda_cast<float>(grad[i*ncols + col]);
         }
 
         dst[dst_row*ncols + col] = sum;
@@ -466,18 +466,17 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    const float   * src0_d = (const float   *) src0->data;
     const int32_t * src1_d = (const int32_t *) src1->data;
     float         * dst_d  = (float         *) dst->data;
 
     cudaStream_t stream = ctx.stream();
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
     GGML_ASSERT(src1->type == GGML_TYPE_I32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
     GGML_ASSERT(ggml_is_contiguous(src0));
-    GGML_ASSERT(ggml_is_contiguous(src1));
+    GGML_ASSERT(src1->nb[0] == sizeof(int32_t));
     GGML_ASSERT(ggml_is_contiguous(dst));
 
     GGML_ASSERT(ne02*ne03 == 1);
@@ -488,5 +487,11 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const int block_num_x = (ne00 + CUDA_GET_ROWS_BACK_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BACK_BLOCK_SIZE;
     const dim3 block_nums(block_num_x, MIN(ne1, (int64_t)UINT16_MAX), 1);
 
-    k_get_rows_back_float<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d, ne00, ne10, ne1);
+    if (src0->type == GGML_TYPE_F16) {
+        k_get_rows_back_float<half, float><<<block_nums, block_dims, 0, stream>>>(
+            (const half *) src0->data, src1_d, dst_d, ne00, ne10, ne1);
+    } else {
+        k_get_rows_back_float<float, float><<<block_nums, block_dims, 0, stream>>>(
+            (const float *) src0->data, src1_d, dst_d, ne00, ne10, ne1);
+    }
 }

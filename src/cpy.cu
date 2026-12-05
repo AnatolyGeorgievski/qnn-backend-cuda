@@ -587,7 +587,7 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
     } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F8_E4M3) {
-        // KV: перевод bf16 → f8 поэлементный. Своё квантование по оси времени — сюда, для f8 или hf8.
+        // KV: перевод bf16 → f8 поэлементный. Своё квантование по оси времени — сюда: блоки mxfp4 (32, e8m0) и nvfp4 (16, ue4m3).
         if (contiguous_srcs) {
             ggml_cpy_scalar_contiguous_cuda<nv_bfloat16, ggml_fp8_e4m3_t>
                 (src0_ddc, src1_ddc, ne, main_stream);
