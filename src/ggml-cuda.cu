@@ -1783,6 +1783,148 @@ static __global__ void k_compute_batched_ptrs(
     ptrs_dst[0*ne23 + i12 + i13*ne12] = (      char *)         dst + i12*nbd2 + i13*nbd3;
 }
 
+// Отход от cuBLAS. Включается GGML_CUDA_OWN_GEMM=1.
+// Плитка — параметр ядра: сейчас BM=32 вдоль M, BN=8 вдоль N. Полная волна была бы 32×16.
+// f32 — одиночная матрица. bf16 — тот же размер, только сплошной маршрут без перестановки.
+// Пакеты, fp8 и hf8 остаются на cuBLAS.
+static bool ggml_cuda_own_gemm_on(void) {
+    const char * e = getenv("GGML_CUDA_OWN_GEMM");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+
+static __global__ void ggml_cuda_gemm_f32_nt(
+        const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ C,
+        int M, int N, int K, int lda, int ldb, int ldc) {
+    constexpr int BM = 32;
+    constexpr int BN = 8;
+    constexpr int BK = 32;
+    __shared__ float As[BM][BK];
+    __shared__ float Bs[BN][BK];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * BM + tx;
+    const int m0 = blockIdx.x * BM;
+    const int n0 = blockIdx.y * BN;
+    float acc = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+#pragma unroll
+        for (int i = 0; i < (BM * BK) / (BM * BN); ++i) {
+            const int e = tid + i * (BM * BN);
+            const int rm = e / BK;
+            const int rk = e - rm * BK;
+            const int gm = m0 + rm;
+            const int gk = k0 + rk;
+            As[rm][rk] = (gm < M && gk < K) ? A[(int64_t) gm * lda + gk] : 0.f;
+        }
+        {
+            const int rk = tx;
+            const int gn = n0 + ty;
+            const int gk = k0 + rk;
+            Bs[ty][rk] = (gn < N && gk < K) ? B[(int64_t) gn * ldb + gk] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            acc += As[tx][k] * Bs[ty][k];
+        }
+        __syncthreads();
+    }
+    if (m0 + tx < M && n0 + ty < N) {
+        C[(int64_t) (n0 + ty) * ldc + (m0 + tx)] = acc;
+    }
+}
+
+static bool ggml_cuda_gemm_f32_nt_launch(
+        const float * A, const float * B, float * C,
+        int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb, int64_t ldc,
+        cudaStream_t stream) {
+    if (!ggml_cuda_own_gemm_on()) {
+        return false;
+    }
+    if (M > INT_MAX || N > INT_MAX || K > INT_MAX || lda > INT_MAX || ldb > INT_MAX || ldc > INT_MAX) {
+        return false;
+    }
+    if (M == 0 || N == 0) {
+        return true;
+    }
+    const dim3 block(32, 8);
+    const dim3 grid(((int) M + 31) / 32, ((int) N + 7) / 8);
+    ggml_cuda_gemm_f32_nt<<<grid, block, 0, stream>>>(
+        A, B, C, (int) M, (int) N, (int) K, (int) lda, (int) ldb, (int) ldc);
+    return true;
+}
+
+// Я (ggml_cuda_gemm_bf16_nt<BM,BN>) считаю C = Aᵀ·B.
+// A и B — bf16, накопление и запись — f32.
+// Плитка BM×BN — параметр. Сейчас вызов <32, 8>. BK = 32.
+// Готово: при сплошном входе без перестановки выход совпадает с эталоном MUL_MAT на CUDA0.
+template<int BM, int BN>
+static __global__ void ggml_cuda_gemm_bf16_nt(
+        const nv_bfloat16 * __restrict__ A, const nv_bfloat16 * __restrict__ B, float * __restrict__ C,
+        int M, int N, int K, int lda, int ldb, int ldc) {
+    constexpr int BK = 32;
+    static_assert(BM > 0 && BN > 0 && (BK % BN) == 0, "плитка BF16");
+    __shared__ float As[BM][BK + 1];
+    __shared__ float Bs[BN][BK + 1];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * BM + tx;
+    const int nthreads = BM * BN;
+    const int m0 = blockIdx.x * BM;
+    const int n0 = blockIdx.y * BN;
+    float acc = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        for (int e = tid; e < BM * BK; e += nthreads) {
+            const int rm = e / BK;
+            const int rk = e - rm * BK;
+            const int gm = m0 + rm;
+            const int gk = k0 + rk;
+            As[rm][rk] = (gm < M && gk < K) ? __bfloat162float(A[(int64_t) gm * lda + gk]) : 0.f;
+        }
+        for (int e = tid; e < BN * BK; e += nthreads) {
+            const int rn = e / BK;
+            const int rk = e - rn * BK;
+            const int gn = n0 + rn;
+            const int gk = k0 + rk;
+            Bs[rn][rk] = (gn < N && gk < K) ? __bfloat162float(B[(int64_t) gn * ldb + gk]) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            acc += As[tx][k] * Bs[ty][k];
+        }
+        __syncthreads();
+    }
+    if (m0 + tx < M && n0 + ty < N) {
+        C[(int64_t) (n0 + ty) * ldc + (m0 + tx)] = acc;
+    }
+}
+
+template<int BM, int BN>
+static bool ggml_cuda_gemm_bf16_nt_launch(
+        const nv_bfloat16 * A, const nv_bfloat16 * B, float * C,
+        int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb, int64_t ldc,
+        cudaStream_t stream) {
+    if (!ggml_cuda_own_gemm_on()) {
+        return false;
+    }
+    if (M > INT_MAX || N > INT_MAX || K > INT_MAX || lda > INT_MAX || ldb > INT_MAX || ldc > INT_MAX) {
+        return false;
+    }
+    if (M == 0 || N == 0) {
+        return true;
+    }
+    const dim3 block(BM, BN);
+    const dim3 grid(((int) M + BM - 1) / BM, ((int) N + BN - 1) / BN);
+    ggml_cuda_gemm_bf16_nt<BM, BN><<<grid, block, 0, stream>>>(
+        A, B, C, (int) M, (int) N, (int) K, (int) lda, (int) ldb, (int) ldc);
+    return true;
+}
+
 // Type traits for mapping ggml types to CUDA/cuBLAS types
 template<ggml_type T>
 struct batched_mul_mat_traits;
@@ -1839,6 +1981,11 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         (compute_type == GGML_TYPE_F32 && ggml_is_contiguous_1(dst)));
 
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    const bool straight_bf16 =
+        src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_BF16 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1;
 
     const int64_t ldc = nb1 / sizeof(float);
     const int64_t ne_dst = ggml_nelements(dst);
@@ -1965,13 +2112,25 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
     if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+        if (!ggml_cuda_gemm_f32_nt_launch(
+                (const float *) src0_ptr, (const float *) src1_ptr, (float *) dst_ptr,
+                ne01, ne11, ne10, s01, s11, ldc, main_stream)) {
         CUBLAS_CHECK(
             cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,
                     (const float *) alpha, (const float *) src0_ptr, s01,
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
+        }
     } else if (ne12 == 1 && ne13 == 1) {
+        bool own_bf16 = false;
+        if (compute_type == GGML_TYPE_BF16 && prefer_f32_output && straight_bf16 &&
+                s01 == ne00 && s11 == ne10) {
+            own_bf16 = ggml_cuda_gemm_bf16_nt_launch<32, 8>(
+                    (const nv_bfloat16 *) src0_ptr, (const nv_bfloat16 *) src1_ptr, (float *) dst_ptr,
+                    ne01, ne11, ne10, s01, s11, ldc, main_stream);
+        }
+        if (!own_bf16) {
         CUBLAS_CHECK(
             cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,
@@ -1980,6 +2139,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,   dst_ptr, cu_data_type,   ldc,
                     cu_compute_type,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
