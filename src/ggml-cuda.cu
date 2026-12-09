@@ -1785,8 +1785,8 @@ static __global__ void k_compute_batched_ptrs(
 
 // Отход от cuBLAS. Включается GGML_CUDA_OWN_GEMM=1.
 // Плитка — параметр ядра: сейчас BM=32 вдоль M, BN=8 вдоль N. Полная волна была бы 32×16.
-// f32 — одиночная матрица. bf16 — тот же размер, только сплошной маршрут без перестановки.
-// Пакеты, fp8 и hf8 остаются на cuBLAS.
+// f32 — одиночная матрица. bf16 и f8_e4m3 — тот же размер, только сплошной маршрут без перестановки.
+// Пакеты и hf8 остаются на cuBLAS.
 static bool ggml_cuda_own_gemm_on(void) {
     const char * e = getenv("GGML_CUDA_OWN_GEMM");
     return e != nullptr && e[0] != '\0' && e[0] != '0';
@@ -1922,6 +1922,209 @@ static bool ggml_cuda_gemm_bf16_nt_launch(
     const dim3 grid(((int) M + BM - 1) / BM, ((int) N + BN - 1) / BN);
     ggml_cuda_gemm_bf16_nt<BM, BN><<<grid, block, 0, stream>>>(
         A, B, C, (int) M, (int) N, (int) K, (int) lda, (int) ldb, (int) ldc);
+    return true;
+}
+
+// Я (ggml_cuda_gemm_fp8_nt<BM,BN>) считаю C = Aᵀ·B.
+// A и B — f8_e4m3, накопление и запись — f32.
+// Плитка BM×BN — параметр. Сейчас вызов <32, 8>. BK = 32.
+// Маршрут: сплошной вход без перестановки, одна матрица.
+template<int BM, int BN>
+static __global__ void ggml_cuda_gemm_fp8_nt(
+        const ggml_fp8_e4m3_t * __restrict__ A, const ggml_fp8_e4m3_t * __restrict__ B, float * __restrict__ C,
+        int M, int N, int K, int lda, int ldb, int ldc) {
+    constexpr int BK = 32;
+    static_assert(BM > 0 && BN > 0 && (BK % BN) == 0, "плитка FP8");
+    __shared__ float As[BM][BK + 1];
+    __shared__ float Bs[BN][BK + 1];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * BM + tx;
+    const int nthreads = BM * BN;
+    const int m0 = blockIdx.x * BM;
+    const int n0 = blockIdx.y * BN;
+    float acc = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        for (int e = tid; e < BM * BK; e += nthreads) {
+            const int rm = e / BK;
+            const int rk = e - rm * BK;
+            const int gm = m0 + rm;
+            const int gk = k0 + rk;
+            As[rm][rk] = (gm < M && gk < K) ? ggml_cuda_f8_e4m3_to_fp32(A[(int64_t) gm * lda + gk].bits) : 0.f;
+        }
+        for (int e = tid; e < BN * BK; e += nthreads) {
+            const int rn = e / BK;
+            const int rk = e - rn * BK;
+            const int gn = n0 + rn;
+            const int gk = k0 + rk;
+            Bs[rn][rk] = (gn < N && gk < K) ? ggml_cuda_f8_e4m3_to_fp32(B[(int64_t) gn * ldb + gk].bits) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            acc += As[tx][k] * Bs[ty][k];
+        }
+        __syncthreads();
+    }
+    if (m0 + tx < M && n0 + ty < N) {
+        C[(int64_t) (n0 + ty) * ldc + (m0 + tx)] = acc;
+    }
+}
+
+template<int BM, int BN>
+static bool ggml_cuda_gemm_fp8_nt_launch(
+        const ggml_fp8_e4m3_t * A, const ggml_fp8_e4m3_t * B, float * C,
+        int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb, int64_t ldc,
+        cudaStream_t stream) {
+    if (!ggml_cuda_own_gemm_on()) {
+        return false;
+    }
+    if (M > INT_MAX || N > INT_MAX || K > INT_MAX || lda > INT_MAX || ldb > INT_MAX || ldc > INT_MAX) {
+        return false;
+    }
+    if (M == 0 || N == 0) {
+        return true;
+    }
+    const dim3 block(BM, BN);
+    const dim3 grid(((int) M + BM - 1) / BM, ((int) N + BN - 1) / BN);
+    ggml_cuda_gemm_fp8_nt<BM, BN><<<grid, block, 0, stream>>>(
+        A, B, C, (int) M, (int) N, (int) K, (int) lda, (int) ldb, (int) ldc);
+    return true;
+}
+
+static bool ggml_cuda_own_fp8_straight(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F8_E4M3 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1
+        && src0->ne[0] == src1->ne[0];
+}
+
+// Вес f8_e4m3, вход f32. Та же плитка. Прогон MUL_MAT берёт эту пару, не f8×f8.
+template<int BM, int BN>
+static __global__ void ggml_cuda_gemm_fp8_f32_nt(
+        const ggml_fp8_e4m3_t * __restrict__ A, const float * __restrict__ B, float * __restrict__ C,
+        int M, int N, int K, int lda, int ldb, int ldc) {
+    constexpr int BK = 32;
+    static_assert(BM > 0 && BN > 0 && (BK % BN) == 0, "плитка FP8");
+    __shared__ float As[BM][BK + 1];
+    __shared__ float Bs[BN][BK + 1];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * BM + tx;
+    const int nthreads = BM * BN;
+    const int m0 = blockIdx.x * BM;
+    const int n0 = blockIdx.y * BN;
+    float acc = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        for (int e = tid; e < BM * BK; e += nthreads) {
+            const int rm = e / BK;
+            const int rk = e - rm * BK;
+            const int gm = m0 + rm;
+            const int gk = k0 + rk;
+            As[rm][rk] = (gm < M && gk < K) ? ggml_cuda_f8_e4m3_to_fp32(A[(int64_t) gm * lda + gk].bits) : 0.f;
+        }
+        for (int e = tid; e < BN * BK; e += nthreads) {
+            const int rn = e / BK;
+            const int rk = e - rn * BK;
+            const int gn = n0 + rn;
+            const int gk = k0 + rk;
+            Bs[rn][rk] = (gn < N && gk < K) ? B[(int64_t) gn * ldb + gk] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            acc += As[tx][k] * Bs[ty][k];
+        }
+        __syncthreads();
+    }
+    if (m0 + tx < M && n0 + ty < N) {
+        C[(int64_t) (n0 + ty) * ldc + (m0 + tx)] = acc;
+    }
+}
+
+template<int BM, int BN>
+static bool ggml_cuda_gemm_fp8_f32_nt_launch(
+        const ggml_fp8_e4m3_t * A, const float * B, float * C,
+        int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb, int64_t ldc,
+        cudaStream_t stream) {
+    if (!ggml_cuda_own_gemm_on()) {
+        return false;
+    }
+    if (M > INT_MAX || N > INT_MAX || K > INT_MAX || lda > INT_MAX || ldb > INT_MAX || ldc > INT_MAX) {
+        return false;
+    }
+    if (M == 0 || N == 0) {
+        return true;
+    }
+    const dim3 block(BM, BN);
+    const dim3 grid(((int) M + BM - 1) / BM, ((int) N + BN - 1) / BN);
+    ggml_cuda_gemm_fp8_f32_nt<BM, BN><<<grid, block, 0, stream>>>(
+        A, B, C, (int) M, (int) N, (int) K, (int) lda, (int) ldb, (int) ldc);
+    return true;
+}
+
+static bool ggml_cuda_own_fp8_f32_straight(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1
+        && src0->ne[0] == src1->ne[0];
+}
+
+// Пакет по оси 2. Строка сплошная, между слоями может быть зазор.
+// Сюда попадает MUL_MAT f8×f32 с bs=[2,1], m_v=17, pad=4.
+static bool ggml_cuda_own_fp8_f32_batch(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[2] < 2 || src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (src0->ne[2] != src1->ne[2] || src1->ne[2] != dst->ne[2]) {
+        return false;
+    }
+    if (src0->ne[0] != src1->ne[0] || src0->ne[1] != dst->ne[0] || src1->ne[1] != dst->ne[1]) {
+        return false;
+    }
+    if (src0->nb[0] != sizeof(ggml_fp8_e4m3_t) || src0->nb[1] != src0->ne[0] * sizeof(ggml_fp8_e4m3_t)) {
+        return false;
+    }
+    if (src1->nb[0] != sizeof(float) || src1->nb[1] != src1->ne[0] * sizeof(float)) {
+        return false;
+    }
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] != dst->ne[0] * sizeof(float)) {
+        return false;
+    }
+    return src1->nb[2] % sizeof(float) == 0 && dst->nb[2] % sizeof(float) == 0;
+}
+
+static bool ggml_cuda_gemm_fp8_f32_batch_launch(
+        const ggml_fp8_e4m3_t * A, const float * B, float * C,
+        int64_t batch, int64_t stride_a_bytes, int64_t stride_b, int64_t stride_c,
+        int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb, int64_t ldc,
+        cudaStream_t stream) {
+    if (!ggml_cuda_own_gemm_on() || batch < 1) {
+        return false;
+    }
+    for (int64_t i = 0; i < batch; ++i) {
+        const ggml_fp8_e4m3_t * Ai = (const ggml_fp8_e4m3_t *) ((const char *) A + i * stride_a_bytes);
+        if (!ggml_cuda_gemm_fp8_f32_nt_launch<32, 8>(
+                Ai, B + i * stride_b, C + i * stride_c,
+                M, N, K, lda, ldb, ldc, stream)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -2144,6 +2347,26 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
         const int64_t smb = ne12 == 1 ? s13 : s12;
+        const int64_t nbatch = ne12 * ne13;
+        bool own_f32_batch = false;
+        if (compute_type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && nbatch > 1) {
+            const float * A = (const float *) src0_ptr;
+            const float * B = (const float *) src1_ptr;
+            float * C = (float *) dst_ptr;
+            const int64_t stride_c = ne1 * ldc;
+            own_f32_batch = true;
+            for (int64_t i = 0; i < nbatch; ++i) {
+                if (!ggml_cuda_gemm_f32_nt_launch(
+                        A + i * sma, B + i * smb, C + i * stride_c,
+                        ne01, ne11, ne10, s01, s11, ldc, main_stream)) {
+                    own_f32_batch = false;
+                    break;
+                }
+            }
+        }
+        if (own_f32_batch) {
+            return;
+        }
 
         // there is no broadcast and src0, src1 are contiguous across dims 2, 3
         // use cublasGemmStridedBatchedEx
@@ -2204,6 +2427,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 }
 
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_cuda_own_fp8_straight(src0, src1, dst) &&
+            ggml_cuda_gemm_fp8_nt_launch<32, 8>(
+                (const ggml_fp8_e4m3_t *) src0->data,
+                (const ggml_fp8_e4m3_t *) src1->data,
+                (float *) dst->data,
+                src0->ne[1], src1->ne[1], src1->ne[0],
+                src0->ne[0], src1->ne[0], (int64_t) (dst->nb[1] / sizeof(float)),
+                ctx.stream())) {
+        return;
+    }
+
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
@@ -2618,9 +2852,35 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     // Вход не f32 уходит в cuBLAS. Для веса f32 это постоянный путь.
-    // bf16 и f8_e4m3 со временем идут своим ядром, пока остаются здесь.
+    // Сплошной f8×f8 без перестановки перехватывается там своим ядром.
+    // bf16 туда же, когда обе матрицы bf16.
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return;
+    }
+
+    if (ggml_cuda_own_fp8_f32_straight(src0, src1, dst) &&
+            ggml_cuda_gemm_fp8_f32_nt_launch<32, 8>(
+                (const ggml_fp8_e4m3_t *) src0->data,
+                (const float *) src1->data,
+                (float *) dst->data,
+                src0->ne[1], src1->ne[1], src1->ne[0],
+                src0->ne[0], src1->ne[0], (int64_t) (dst->nb[1] / sizeof(float)),
+                ctx.stream())) {
+        return;
+    }
+
+    if (ggml_cuda_own_fp8_f32_batch(src0, src1, dst) &&
+            ggml_cuda_gemm_fp8_f32_batch_launch(
+                (const ggml_fp8_e4m3_t *) src0->data,
+                (const float *) src1->data,
+                (float *) dst->data,
+                src0->ne[2], (int64_t) src0->nb[2],
+                (int64_t) (src1->nb[2] / sizeof(float)),
+                (int64_t) (dst->nb[2] / sizeof(float)),
+                src0->ne[1], src1->ne[1], src1->ne[0],
+                src0->ne[0], src1->ne[0], dst->ne[0],
+                ctx.stream())) {
         return;
     }
 
