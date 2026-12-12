@@ -2,6 +2,52 @@
 #include "convert.cuh"
 #include "mma.cuh"
 
+// Точечная свёртка 1×1: C(m, n) = sum_k A[m + k*M] * B[k + n*K], A и B — f16, C — f32.
+// Плитка 32×8. m — позиция карты, n — выходной канал, k — входной канал.
+static __global__ void conv2d_pw_gemm(
+        const half * __restrict__ A, const half * __restrict__ B, float * __restrict__ C,
+        int M, int N, int K) {
+    constexpr int BM = 32;
+    constexpr int BN = 8;
+    constexpr int BK = 32;
+    __shared__ float As[BM][BK + 1];
+    __shared__ float Bs[BN][BK + 1];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * BM + tx;
+    const int nthreads = BM * BN;
+    const int m0 = blockIdx.x * BM;
+    const int n0 = blockIdx.y * BN;
+    float acc = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        for (int e = tid; e < BM * BK; e += nthreads) {
+            const int rm = e / BK;
+            const int rk = e - rm * BK;
+            const int gm = m0 + rm;
+            const int gk = k0 + rk;
+            As[rm][rk] = (gm < M && gk < K) ? __half2float(A[(int64_t) gm + (int64_t) gk * M]) : 0.f;
+        }
+        for (int e = tid; e < BN * BK; e += nthreads) {
+            const int rn = e / BK;
+            const int rk = e - rn * BK;
+            const int gn = n0 + rn;
+            const int gk = k0 + rk;
+            Bs[rn][rk] = (gn < N && gk < K) ? __half2float(B[(int64_t) gk + (int64_t) gn * K]) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            acc += As[tx][k] * Bs[ty][k];
+        }
+        __syncthreads();
+    }
+    if (m0 + tx < M && n0 + ty < N) {
+        C[(int64_t) (n0 + ty) * M + (m0 + tx)] = acc;
+    }
+}
+
 struct conv_params {
     const int64_t IW, IH;
     const int64_t OW, OH;
@@ -438,8 +484,20 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const conv_params padded_params = { pw, ph, OW, OH, KW, KH, ST_X, ST_Y, 0, 0, DL_X, DL_Y, IC, OC, B, total,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         if (use_blas) {
+            const int positions = int(OW * OH);
+            const char * own = getenv("GGML_CUDA_OWN_GEMM");
+            if (own != nullptr && own[0] != '\0' && own[0] != '0' &&
+                    positions <= INT_MAX && OC <= INT_MAX && IC <= INT_MAX) {
+                const dim3 block(32, 8);
+                const dim3 grid((positions + 31) / 32, (int(OC) + 7) / 8);
+                for (int n = 0; n < B; ++n) {
+                    conv2d_pw_gemm<<<grid, block, 0, st>>>(
+                        x_half.get() + int64_t(n) * IC * positions, (const half *) K_D,
+                        Y_D + int64_t(n) * OC * positions, positions, int(OC), int(IC));
+                }
+                return;
+            }
             const float    alpha = 1.0f, beta = 0.0f;
-            const int      positions = int(OW * OH);
             cublasHandle_t cublas_h  = ctx.cublas_handle();
             for (int n = 0; n < B; ++n) {
                 CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_N, CUBLAS_OP_N, positions, int(OC), int(IC), &alpha,

@@ -2071,58 +2071,63 @@ static bool ggml_cuda_gemm_fp8_f32_nt_launch(
     return true;
 }
 
-static bool ggml_cuda_own_fp8_f32_straight(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+// Вес f8_e4m3, вход f32, в том числе перестановка и пакет.
+// K в строке сплошной (nb[0] равен байту). Шаг строки и шаг слоя берутся из nb[].
+static bool ggml_cuda_own_fp8_f32_any(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (!ggml_cuda_own_gemm_on()) {
+        return false;
+    }
     if (src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
-        return false;
-    }
-    return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1
-        && src0->ne[0] == src1->ne[0];
-}
-
-// Пакет по оси 2. Строка сплошная, между слоями может быть зазор.
-// Сюда попадает MUL_MAT f8×f32 с bs=[2,1], m_v=17, pad=4.
-static bool ggml_cuda_own_fp8_f32_batch(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    if (src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return false;
-    }
-    if (src0->ne[2] < 2 || src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
-        return false;
-    }
-    if (src0->ne[2] != src1->ne[2] || src1->ne[2] != dst->ne[2]) {
+    if (src0->nb[0] != sizeof(ggml_fp8_e4m3_t) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
         return false;
     }
     if (src0->ne[0] != src1->ne[0] || src0->ne[1] != dst->ne[0] || src1->ne[1] != dst->ne[1]) {
         return false;
     }
-    if (src0->nb[0] != sizeof(ggml_fp8_e4m3_t) || src0->nb[1] != src0->ne[0] * sizeof(ggml_fp8_e4m3_t)) {
+    if (src0->ne[2] == 0 || src0->ne[3] == 0 || src1->ne[2] % src0->ne[2] != 0 || src1->ne[3] % src0->ne[3] != 0) {
         return false;
     }
-    if (src1->nb[0] != sizeof(float) || src1->nb[1] != src1->ne[0] * sizeof(float)) {
+    if (dst->ne[2] != src1->ne[2] || dst->ne[3] != src1->ne[3]) {
         return false;
     }
-    if (dst->nb[0] != sizeof(float) || dst->nb[1] != dst->ne[0] * sizeof(float)) {
+    if (src1->nb[1] % sizeof(float) != 0 || dst->nb[1] % sizeof(float) != 0) {
         return false;
     }
-    return src1->nb[2] % sizeof(float) == 0 && dst->nb[2] % sizeof(float) == 0;
+    const int64_t M = src0->ne[1];
+    const int64_t N = src1->ne[1];
+    const int64_t K = src1->ne[0];
+    const int64_t lda = (int64_t) src0->nb[1];
+    const int64_t ldb = (int64_t) (src1->nb[1] / sizeof(float));
+    const int64_t ldc = (int64_t) (dst->nb[1] / sizeof(float));
+    return M <= INT_MAX && N <= INT_MAX && K <= INT_MAX && lda <= INT_MAX && ldb <= INT_MAX && ldc <= INT_MAX;
 }
 
-static bool ggml_cuda_gemm_fp8_f32_batch_launch(
-        const ggml_fp8_e4m3_t * A, const float * B, float * C,
-        int64_t batch, int64_t stride_a_bytes, int64_t stride_b, int64_t stride_c,
-        int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb, int64_t ldc,
-        cudaStream_t stream) {
-    if (!ggml_cuda_own_gemm_on() || batch < 1) {
-        return false;
-    }
-    for (int64_t i = 0; i < batch; ++i) {
-        const ggml_fp8_e4m3_t * Ai = (const ggml_fp8_e4m3_t *) ((const char *) A + i * stride_a_bytes);
-        if (!ggml_cuda_gemm_fp8_f32_nt_launch<32, 8>(
-                Ai, B + i * stride_b, C + i * stride_c,
-                M, N, K, lda, ldb, ldc, stream)) {
-            return false;
+static bool ggml_cuda_gemm_fp8_f32_any_launch(
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cudaStream_t stream) {
+    const int64_t r2 = src1->ne[2] / src0->ne[2];
+    const int64_t r3 = src1->ne[3] / src0->ne[3];
+    const int64_t M = src0->ne[1];
+    const int64_t N = src1->ne[1];
+    const int64_t K = src1->ne[0];
+    const int64_t lda = (int64_t) src0->nb[1];
+    const int64_t ldb = (int64_t) (src1->nb[1] / sizeof(float));
+    const int64_t ldc = (int64_t) (dst->nb[1] / sizeof(float));
+    const char * A0 = (const char *) src0->data;
+    const char * B0 = (const char *) src1->data;
+    char * C0 = (char *) dst->data;
+
+    for (int64_t i13 = 0; i13 < src1->ne[3]; ++i13) {
+        for (int64_t i12 = 0; i12 < src1->ne[2]; ++i12) {
+            const int64_t i02 = i12 / r2;
+            const int64_t i03 = i13 / r3;
+            const ggml_fp8_e4m3_t * A = (const ggml_fp8_e4m3_t *) (A0 + i02 * src0->nb[2] + i03 * src0->nb[3]);
+            const float * B = (const float *) (B0 + i12 * src1->nb[2] + i13 * src1->nb[3]);
+            float * C = (float *) (C0 + i12 * dst->nb[2] + i13 * dst->nb[3]);
+            if (!ggml_cuda_gemm_fp8_f32_nt_launch<32, 8>(A, B, C, M, N, K, lda, ldb, ldc, stream)) {
+                return false;
+            }
         }
     }
     return true;
@@ -2380,8 +2385,35 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 cu_compute_type,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     } else {
-        // use cublasGemmBatchedEx
+        // Перестановка и широковещание: у каждой матрицы пакета свой адрес.
         const int64_t ne23 = ne12*ne13;
+        if (compute_type == GGML_TYPE_F32 && ggml_cuda_own_gemm_on() && ne23 > 0 &&
+                ne01 <= INT_MAX && ne11 <= INT_MAX && ne10 <= INT_MAX &&
+                s01 <= INT_MAX && s11 <= INT_MAX && ldc <= INT_MAX) {
+            const char * A0 = (const char *) src0_ptr;
+            const char * B0 = (const char *) src1_ptr;
+            char * C0 = (char *) dst_ptr;
+            bool own_f32_ptrs = true;
+            for (int64_t i13 = 0; own_f32_ptrs && i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    const int64_t i03 = i13 / r3;
+                    const int64_t i02 = i12 / r2;
+                    const float * A = (const float *) (A0 + (i02 * s02 + i03 * s03) * sizeof(float));
+                    const float * B = (const float *) (B0 + (i12 * s12 + i13 * s13) * sizeof(float));
+                    float * C = (float *) (C0 + i12 * nbd2 + i13 * nbd3);
+                    if (!ggml_cuda_gemm_f32_nt_launch(
+                            A, B, C, ne01, ne11, ne10, s01, s11, ldc, main_stream)) {
+                        own_f32_ptrs = false;
+                        break;
+                    }
+                }
+            }
+            if (own_f32_ptrs) {
+                return;
+            }
+        }
+
+        // use cublasGemmBatchedEx
 
         ggml_cuda_pool_alloc<const void *> ptrs_src(ctx.pool(), 2*ne23);
         ggml_cuda_pool_alloc<      void *> ptrs_dst(ctx.pool(), 1*ne23);
@@ -2859,28 +2891,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
-    if (ggml_cuda_own_fp8_f32_straight(src0, src1, dst) &&
-            ggml_cuda_gemm_fp8_f32_nt_launch<32, 8>(
-                (const ggml_fp8_e4m3_t *) src0->data,
-                (const float *) src1->data,
-                (float *) dst->data,
-                src0->ne[1], src1->ne[1], src1->ne[0],
-                src0->ne[0], src1->ne[0], (int64_t) (dst->nb[1] / sizeof(float)),
-                ctx.stream())) {
-        return;
-    }
-
-    if (ggml_cuda_own_fp8_f32_batch(src0, src1, dst) &&
-            ggml_cuda_gemm_fp8_f32_batch_launch(
-                (const ggml_fp8_e4m3_t *) src0->data,
-                (const float *) src1->data,
-                (float *) dst->data,
-                src0->ne[2], (int64_t) src0->nb[2],
-                (int64_t) (src1->nb[2] / sizeof(float)),
-                (int64_t) (dst->nb[2] / sizeof(float)),
-                src0->ne[1], src1->ne[1], src1->ne[0],
-                src0->ne[0], src1->ne[0], dst->ne[0],
-                ctx.stream())) {
+    if (ggml_cuda_own_fp8_f32_any(src0, src1, dst) &&
+            ggml_cuda_gemm_fp8_f32_any_launch(src0, src1, dst, ctx.stream())) {
         return;
     }
 
@@ -6755,7 +6767,8 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                 const bool a_ok = a == GGML_TYPE_F32 || a == GGML_TYPE_F16 || a == GGML_TYPE_BF16 ||
                     a == GGML_TYPE_F8_E4M3 || a == GGML_TYPE_Q4_0 || a == GGML_TYPE_Q4_1 ||
                     a == GGML_TYPE_Q5_0 || a == GGML_TYPE_Q5_1 || a == GGML_TYPE_Q8_0 ||
-                    a == GGML_TYPE_Q4_K || a == GGML_TYPE_Q6_K;
+                    a == GGML_TYPE_Q4_K || a == GGML_TYPE_Q6_K ||
+                    a == GGML_TYPE_MXFP4 || a == GGML_TYPE_NVFP4;
                 return op->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && a_ok &&
                     (a == GGML_TYPE_F32 || ggml_is_contiguous(op->src[0]));
             }
@@ -6858,6 +6871,11 @@ static bool ggml_cuda_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_Q8_0) {
+                    return true;
+                }
+                if ((src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16 || src0_type == GGML_TYPE_BF16) &&
+                    (src1_type == GGML_TYPE_MXFP4 || src1_type == GGML_TYPE_NVFP4) &&
+                    op->src[0]->ne[0] % ggml_blck_size(src1_type) == 0) {
                     return true;
                 }
                 if (src0_type == GGML_TYPE_Q8_0 && src1_type == GGML_TYPE_F32) {

@@ -134,6 +134,118 @@ static __device__ void quantize_f32_q5_1_block(const float * __restrict__ x, blo
     memcpy(y->qh, &qh, sizeof(qh));
 }
 
+static __device__ float cpy_e8m0_to_fp32_half(uint8_t x) {
+    uint32_t bits;
+    if (x < 2) {
+        bits = 0x00200000u << x;
+    } else {
+        bits = (uint32_t) (x - 1) << 23;
+    }
+    float result;
+    memcpy(&result, &bits, sizeof(float));
+    return result;
+}
+
+static __device__ int cpy_best_index_mxfp4(float x, float e) {
+    int best = 0;
+    float best_err = fabsf((float) kvalues_mxfp4[0] * e - x);
+    for (int i = 1; i < 16; ++i) {
+        const float err = fabsf((float) kvalues_mxfp4[i] * e - x);
+        if (err < best_err) {
+            best = i;
+            best_err = err;
+        }
+    }
+    return best;
+}
+
+static __device__ float cpy_ue4m3_to_fp32(uint8_t x) {
+    if (x == 0 || x == 0x7F) {
+        return 0.0f;
+    }
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+    float raw;
+    if (exp == 0) {
+        raw = ldexpf((float) man, -9);
+    } else {
+        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
+    }
+    return raw * 0.5f;
+}
+
+static __device__ uint8_t cpy_fp32_to_ue4m3(float x) {
+    if (!(x > 0.0f)) {
+        return 0;
+    }
+    if (x > 448.0f) {
+        x = 448.0f;
+    }
+    uint32_t bits;
+    memcpy(&bits, &x, 4);
+    const int fp32_exp = (int) ((bits >> 23) & 0xFF) - 127;
+    const int fp32_man = (int) ((bits >> 20) & 0x7);
+    int ue4m3_exp = fp32_exp + 7;
+    if (ue4m3_exp <= 0) {
+        int man = (int) (x * 512.0f + 0.5f);
+        if (man > 7) {
+            man = 7;
+        }
+        if (man < 1) {
+            return 0;
+        }
+        return (uint8_t) man;
+    }
+    if (ue4m3_exp >= 15) {
+        return 0x7E;
+    }
+    const int round_bit = (int) ((bits >> 19) & 1);
+    int ue4m3_man = fp32_man + round_bit;
+    if (ue4m3_man > 7) {
+        ue4m3_man = 0;
+        ue4m3_exp++;
+        if (ue4m3_exp >= 15) {
+            return 0x7E;
+        }
+    }
+    return (uint8_t) ((ue4m3_exp << 3) | ue4m3_man);
+}
+
+// Блок ggml, не раскладка MMQ. Шкала e8m0 на 32 значения, как quantize_row_mxfp4_ref.
+static __device__ void quantize_f32_mxfp4_block(const float * __restrict__ x, block_mxfp4 * __restrict__ y) {
+    float amax = 0.0f;
+    for (int j = 0; j < QK_MXFP4; ++j) {
+        amax = fmaxf(amax, fabsf(x[j]));
+    }
+    const uint8_t e = amax > 0.0f ? (uint8_t) (floorf(log2f(amax)) - 2.0f + 127.0f) : 0;
+    const float d = cpy_e8m0_to_fp32_half(e);
+    y->e = e;
+    for (int j = 0; j < QK_MXFP4 / 2; ++j) {
+        const uint8_t x0 = (uint8_t) cpy_best_index_mxfp4(x[j], d);
+        const uint8_t x1 = (uint8_t) cpy_best_index_mxfp4(x[QK_MXFP4 / 2 + j], d);
+        y->qs[j] = (uint8_t) (x0 | (x1 << 4));
+    }
+}
+
+// Четыре шкалы ue4m3, по 16 значений. Как quantize_row_nvfp4_ref.
+static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+    for (int s = 0; s < QK_NVFP4 / QK_NVFP4_SUB; ++s) {
+        const float * xb = x + s * QK_NVFP4_SUB;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
+            amax = fmaxf(amax, fabsf(xb[j]));
+        }
+        const uint8_t ue = cpy_fp32_to_ue4m3(amax / 6.0f);
+        y->d[s] = ue;
+        const float d = cpy_ue4m3_to_fp32(ue);
+        for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+            const uint8_t x0 = (uint8_t) cpy_best_index_mxfp4(xb[j], d);
+            const uint8_t x1 = (uint8_t) cpy_best_index_mxfp4(xb[QK_NVFP4_SUB / 2 + j], d);
+            y->qs[s * (QK_NVFP4_SUB / 2) + j] = (uint8_t) (x0 | (x1 << 4));
+        }
+    }
+}
+
 static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, block_q8_0 * __restrict__ y) {
     float amax = 0.0f; // absolute max
 

@@ -601,6 +601,105 @@ __global__ void ssm_ssd_init_state_kernel(
     s_cur[s * state_size + idx] = s_src[idx];
 }
 
+static bool ssm_own_gemm_on(void) {
+    const char * e = getenv("GGML_CUDA_OWN_GEMM");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+
+// Плитка 32×8, накопление f32.
+// a_row: A[k + m*lda], иначе A[m + k*lda]. То же для B и n.
+template<typename TA, typename TB, bool a_row, bool b_row, bool beta_one>
+static __global__ void ssm_gemm_f32(
+        const TA * __restrict__ A, const TB * __restrict__ B, float * __restrict__ C,
+        int M, int N, int K, int lda, int ldb, int ldc,
+        int64_t stride_a, int64_t stride_b, int64_t stride_c) {
+    constexpr int BM = 32;
+    constexpr int BN = 8;
+    constexpr int BK = 32;
+    __shared__ float As[BM][BK + 1];
+    __shared__ float Bs[BN][BK + 1];
+
+    const int batch = blockIdx.z;
+    A += (int64_t) batch * stride_a;
+    B += (int64_t) batch * stride_b;
+    C += (int64_t) batch * stride_c;
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * BM + tx;
+    const int nthreads = BM * BN;
+    const int m0 = blockIdx.x * BM;
+    const int n0 = blockIdx.y * BN;
+    float acc = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        for (int e = tid; e < BM * BK; e += nthreads) {
+            const int rm = e / BK;
+            const int rk = e - rm * BK;
+            const int gm = m0 + rm;
+            const int gk = k0 + rk;
+            float av = 0.f;
+            if (gm < M && gk < K) {
+                const TA raw = a_row ? A[(int64_t) gk + (int64_t) gm * lda]
+                                     : A[(int64_t) gm + (int64_t) gk * lda];
+                if constexpr (sizeof(TA) == sizeof(float)) {
+                    av = raw;
+                } else {
+                    av = __half2float(raw);
+                }
+            }
+            As[rm][rk] = av;
+        }
+        for (int e = tid; e < BN * BK; e += nthreads) {
+            const int rn = e / BK;
+            const int rk = e - rn * BK;
+            const int gn = n0 + rn;
+            const int gk = k0 + rk;
+            float bv = 0.f;
+            if (gn < N && gk < K) {
+                const TB raw = b_row ? B[(int64_t) gk + (int64_t) gn * ldb]
+                                     : B[(int64_t) gn + (int64_t) gk * ldb];
+                if constexpr (sizeof(TB) == sizeof(float)) {
+                    bv = raw;
+                } else {
+                    bv = __half2float(raw);
+                }
+            }
+            Bs[rn][rk] = bv;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            acc += As[tx][k] * Bs[ty][k];
+        }
+        __syncthreads();
+    }
+    if (m0 + tx < M && n0 + ty < N) {
+        float * out = C + (int64_t) (n0 + ty) * ldc + (m0 + tx);
+        if constexpr (beta_one) {
+            *out += acc;
+        } else {
+            *out = acc;
+        }
+    }
+}
+
+template<typename TA, typename TB, bool a_row, bool b_row, bool beta_one>
+static void ssm_gemm_launch(
+        const TA * A, const TB * B, float * C,
+        int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb, int64_t ldc,
+        int batch, int64_t stride_a, int64_t stride_b, int64_t stride_c,
+        cudaStream_t stream) {
+    if (M == 0 || N == 0 || batch <= 0) {
+        return;
+    }
+    const dim3 block(32, 8);
+    const dim3 grid((int) ((M + 31) / 32), (int) ((N + 7) / 8), batch);
+    ssm_gemm_f32<TA, TB, a_row, b_row, beta_one><<<grid, block, 0, stream>>>(
+        A, B, C, (int) M, (int) N, (int) K, (int) lda, (int) ldb, (int) ldc,
+        stride_a, stride_b, stride_c);
+}
+
 // SSD (State Space Duality) dispatch for Mamba-2 prefill.
 // Chunked matmuls: CB, materialize M + cuBLAS Y, S@C, B@X_dt.
 // All strides are in elements (floats), not bytes.
@@ -684,7 +783,12 @@ static void ssm_scan_ssd_f32_cuda(
             const float * B_s = src4_d + s * B_stride_seq + chunk_offset * B_stride_tok;
             float *      CB_s = CB + s * chunk_len * chunk_len * n_group;
 
-            if (n_group == 1) {
+            if (ssm_own_gemm_on()) {
+                ssm_gemm_launch<float, float, true, true, false>(
+                    C_s, B_s, CB_s,
+                    chunk_len, chunk_len, d_state, lda_C_src, ldb_B_src, chunk_len,
+                    (int) n_group, d_state, d_state, chunk_len * chunk_len, stream);
+            } else if (n_group == 1) {
                 CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     chunk_len, chunk_len, d_state,
                     &alpha_one, C_s, lda_C_src, B_s, ldb_B_src,
@@ -730,6 +834,12 @@ static void ssm_scan_ssd_f32_cuda(
             for (int64_t s = 0; s < n_seq; s++) {
                 float * dst_chunk = dst_d + s * d_inner * n_tok + chunk_offset * d_inner;
 
+                if (ssm_own_gemm_on()) {
+                    ssm_gemm_launch<float, float, true, true, false>(
+                        s_cur + s * stride_S * n_head, C_scaled + s * stride_Cs * n_head, dst_chunk,
+                        head_dim, chunk_len, d_state, d_state, d_state, d_inner,
+                        (int) n_head, stride_S, stride_Cs, head_dim, stream);
+                } else {
                 CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     head_dim, chunk_len, d_state,
                     &alpha_one,
@@ -739,6 +849,7 @@ static void ssm_scan_ssd_f32_cuda(
                     dst_chunk, CUDA_R_32F, d_inner, head_dim,
                     n_head,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                }
             }
         }
 
@@ -750,6 +861,12 @@ static void ssm_scan_ssd_f32_cuda(
 
             for (int64_t s = 0; s < n_seq; s++) {
                 float * dst_chunk = dst_d + s * d_inner * n_tok + chunk_offset * d_inner;
+                if (ssm_own_gemm_on()) {
+                    ssm_gemm_launch<half, half, false, false, true>(
+                        X_dt + s * stride_X_h * n_head, M_mat + s * stride_M * n_head, dst_chunk,
+                        head_dim, chunk_len, chunk_len, head_dim, chunk_len, d_inner,
+                        (int) n_head, stride_X_h, stride_M, head_dim, stream);
+                } else {
                 CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     head_dim, chunk_len, chunk_len,
                     &alpha_one,
@@ -759,6 +876,7 @@ static void ssm_scan_ssd_f32_cuda(
                     dst_chunk, CUDA_R_32F, d_inner, head_dim,
                     n_head,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                }
             }
         }
 
@@ -780,6 +898,13 @@ static void ssm_scan_ssd_f32_cuda(
 
             for (int64_t s = 0; s < n_seq; s++) {
                 // X_dt is d-fastest {hd, C}, read as OP_T to get {C, hd}
+                if (ssm_own_gemm_on()) {
+                    ssm_gemm_launch<half, half, false, false, true>(
+                        B_weighted + s * stride_Bw * n_head, X_dt + s * stride_X * n_head,
+                        s_cur + s * stride_S * n_head,
+                        d_state, head_dim, chunk_len, d_state, head_dim, d_state,
+                        (int) n_head, stride_Bw, stride_X, stride_S, stream);
+                } else {
                 CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     d_state, head_dim, chunk_len,
                     &alpha_one,
@@ -789,6 +914,7 @@ static void ssm_scan_ssd_f32_cuda(
                     s_cur      + s * stride_S  * n_head, CUDA_R_32F, d_state, stride_S,
                     n_head,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                }
             }
         }
     }

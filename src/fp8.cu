@@ -88,6 +88,13 @@ static void fp8_destroy_matmul(
 bool ggml_cuda_mul_mat_fp8(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_tensor * weight_scale) {
+    // Свой GEMM уже считает вес f8_e4m3 на вход f32. Здесь вход ещё квантуется
+    // в f8 и умножение идёт через cublasLt, вместе со шкалой. При флаге узел
+    // шкалы остаётся в графе, этот вызов его не забирает.
+    const char * own = getenv("GGML_CUDA_OWN_GEMM");
+    if (own != nullptr && own[0] != '\0' && own[0] != '0') {
+        return false;
+    }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!fp8_mma_hardware_available(cc) || src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || src0->ne[0] % 16 != 0 || src0->ne[1] % 16 != 0 ||
